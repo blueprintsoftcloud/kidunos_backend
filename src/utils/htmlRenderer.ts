@@ -190,6 +190,19 @@ export const renderDynamicHtml = async (): Promise<string | null> => {
     );
   }
 
+  // Also replace or inject apple-touch-icon
+  if (/<link[^>]*rel=["']apple-touch-icon["'][^>]*>/i.test(html)) {
+    html = html.replace(
+      /<link[^>]*rel=["']apple-touch-icon["'][^>]*>/i,
+      `<link rel="apple-touch-icon" href="${escapeHtmlAttr(favicon)}" />`,
+    );
+  } else {
+    html = html.replace(
+      "</head>",
+      `  <link rel="apple-touch-icon" href="${escapeHtmlAttr(favicon)}" />\n</head>`,
+    );
+  }
+
   // 3. Replace or inject meta description
   if (/<meta[^>]*name=["']description["'][^>]*>/i.test(html)) {
     html = html.replace(

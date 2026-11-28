@@ -164,7 +164,7 @@ export const createApp = () => {
   // ── SEO: sitemap.xml / robots.txt / favicon ──────────────────────────────────
   app.get("/sitemap.xml", getSitemap);
   app.get("/robots.txt", getRobotsTxt);
-  app.get(["/favicon.ico", "/favicon.png"], async (req, res) => {
+  app.get(["/favicon.ico", "/favicon.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/vite.svg"], async (req, res) => {
     try {
       const faviconUrl = await getFaviconUrl();
       if (faviconUrl && faviconUrl.startsWith("http")) {
