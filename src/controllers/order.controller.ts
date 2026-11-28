@@ -2862,8 +2862,8 @@ export const placeAdminOrder = async (req: Request, res: Response) => {
             isVerified: true,
             isActive: true,
             tokenVersion: 0,
-            emailVerifiedAt: null,
-            posActivationRequired: true,
+            emailVerifiedAt: new Date(),
+            posActivationRequired: false,
           },
           select: {
             id: true,

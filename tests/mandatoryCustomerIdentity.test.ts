@@ -526,7 +526,7 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
       expect(await Order.countDocuments()).toBe(0);
     });
 
-    it("creates normalized POS customer with emailVerifiedAt: null, places order, handles conflicts, and rejects concurrent duplicates", async () => {
+    it("creates normalized POS customer ready for email login, places order, handles conflicts, and rejects concurrent duplicates", async () => {
       const { product, adminJwt } = await seedPosActorAndProduct(10);
       await ensurePrepEmailUniqueIndex({ apply: true });
       jest.spyOn(globalThis, "fetch").mockResolvedValue({
@@ -537,7 +537,7 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
 
       const { csrfToken, origin } = await bootstrapCsrfAgent(appCtx.app);
 
-      // 1. Valid POS new customer creation (normalizes +91 phone & mixed-case email, sets emailVerifiedAt: null)
+      // 1. Valid POS new customer creation (normalizes UAE phone & mixed-case email)
       const createRes = await request(appCtx.app)
         .post("/api/order/admin-order/place")
         .set("Origin", origin)
@@ -547,7 +547,7 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
         .send({
           newCustomer: {
             username: "  Ramesh Menon ",
-            phone: "+91 98611-22334",
+            phone: "+971 50 611-2233",
             email: "  Ramesh.Menon@Storra.TEST ",
           },
           items: [{ productId: product.id, quantity: 2 }],
@@ -561,12 +561,13 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
       expect(createRes.body.order?.finalAmount).toBe(900);
       expect(createRes.body.customer?.email).toBe("ramesh.menon@storra.test");
 
-      const posUser = await User.findOne({ phone: "9861122334" }).lean();
+      const posUser = await User.findOne({ phone: "506112233" }).lean();
       expect(posUser).toBeTruthy();
       expect(posUser?.email).toBe("ramesh.menon@storra.test");
       expect(posUser?.role).toBe("CUSTOMER");
       expect(posUser?.isVerified).toBe(true);
-      expect(posUser?.emailVerifiedAt).toBeNull();
+      expect(posUser?.emailVerifiedAt).toBeTruthy();
+      expect(posUser?.posActivationRequired).toBe(false);
 
       const updatedProduct = await Product.findById(product._id).lean();
       expect(updatedProduct?.stock).toBe(8);
@@ -581,7 +582,7 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
         .send({
           newCustomer: {
             username: "Duplicate Email Attempt",
-            phone: "9861199999",
+            phone: "0506119999",
             email: "ramesh.menon@storra.test",
           },
           items: [{ productId: product.id, quantity: 1 }],
@@ -603,7 +604,7 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
         .send({
           newCustomer: {
             username: "Admin Email Collision",
-            phone: "9861188888",
+            phone: "0506188888",
             email: "pos.admin@storra.test",
           },
           items: [{ productId: product.id, quantity: 1 }],
@@ -625,7 +626,7 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
           .send({
             newCustomer: {
               username: "Concurrent POS A",
-              phone: "9861177771",
+              phone: "0506177771",
               email: "pos.concurrent@storra.test",
             },
             items: [{ productId: product.id, quantity: 1 }],
@@ -640,7 +641,7 @@ describe("PR 1 Final Correction — Mandatory Customer Email & Phone + Prep Inde
           .send({
             newCustomer: {
               username: "Concurrent POS B",
-              phone: "9861177772",
+              phone: "0506177772",
               email: "  POS.CONCURRENT@Storra.TEST ",
             },
             items: [{ productId: product.id, quantity: 1 }],

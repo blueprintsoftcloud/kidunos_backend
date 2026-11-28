@@ -311,7 +311,7 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
       };
     };
 
-    it("enforces ORDER_CREATE RBAC, allows unblocked POS order when skipped, blocks Email OTP login until counter verified, and activates cleanly upon pos_counter_verify", async () => {
+    it("enforces ORDER_CREATE RBAC and allows new customers from POS orders to use Email OTP login without counter verification", async () => {
       await AppSetting.create({ key: CUSTOMER_EMAIL_OTP_FLAG_KEY, value: true });
       jest.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
         const urlStr = String(url);
@@ -339,7 +339,7 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
       const { adminJwt, staffNoPermJwt, staffWithPermJwt, product } = await seedPosInventory();
       const { origin, csrfToken } = await bootstrapCsrfAgent(appCtx.app);
 
-      // 1. Place offline POS order creating new customer (counter email verification skipped)
+      // 1. Place offline POS order creating a customer who can use Email OTP login immediately
       const orderRes = await request(appCtx.app)
         .post("/api/order/admin-order/place")
         .set("Origin", origin)
@@ -349,7 +349,7 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
         .send({
           newCustomer: {
             username: "Walkin Counter Customer",
-            phone: "9840001111",
+            phone: "0501234567",
             email: "walkin.counter@storra.test",
           },
           items: [{ productId: product.id, quantity: 1 }],
@@ -357,15 +357,15 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
         });
 
       expect(orderRes.status).toBe(201);
-      expect(orderRes.body.customer?.emailVerifiedAt).toBeNull();
-      expect(orderRes.body.customer?.posActivationRequired).toBe(true);
+      expect(orderRes.body.customer?.emailVerifiedAt).toBeTruthy();
+      expect(orderRes.body.customer?.posActivationRequired).toBe(false);
 
       const walkinCustomerId = orderRes.body.customer.id as string;
       const dbWalkin = await User.findById(walkinCustomerId).lean();
-      expect(dbWalkin?.emailVerifiedAt).toBeNull();
-      expect(dbWalkin?.posActivationRequired).toBe(true);
+      expect(dbWalkin?.emailVerifiedAt).toBeTruthy();
+      expect(dbWalkin?.posActivationRequired).toBe(false);
 
-      // 2. While counter verification is skipped, customer CANNOT activate Email OTP login
+      // 2. Email OTP login is available without a separate counter-verification OTP
       const customerLoginAttempt = await request(appCtx.app)
         .post("/api/auth/customer/login/request-otp")
         .set("Origin", origin)
@@ -373,29 +373,14 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
         .set("Cookie", [`csrfToken=${csrfToken}`])
         .set("X-Forwarded-For", nextTestIp())
         .send({ email: "walkin.counter@storra.test" });
-      expect(customerLoginAttempt.status).toBe(403);
-      expect(customerLoginAttempt.body.code).toBe("EMAIL_NOT_VERIFIED");
-      expect(
-        await OtpChallenge.countDocuments({
-          email: "walkin.counter@storra.test",
-          purpose: "customer_login",
-        }),
-      ).toBe(0);
+      expect(customerLoginAttempt.status).toBe(200);
+      const loginChallenge = await OtpChallenge.findOne({
+        challengeId: customerLoginAttempt.body.challengeId,
+      }).lean();
+      expect(loginChallenge?.purpose).toBe("customer_login");
+      expect(loginChallenge?.isDecoy).toBe(false);
 
-      // Knowing the phone number via SMS prep login does NOT stamp emailVerifiedAt or clear posActivationRequired
-      const smsLogin = await request(appCtx.app)
-        .post("/api/auth/mobile/login")
-        .set("Origin", origin)
-        .set("X-CSRF-Token", csrfToken)
-        .set("Cookie", [`csrfToken=${csrfToken}`])
-        .set("X-Forwarded-For", nextTestIp())
-        .send({ phone: "9840001111", accessToken: "919840001111" });
-      expect(smsLogin.status).toBe(200);
-      const afterSmsUser = await User.findById(walkinCustomerId).lean();
-      expect(afterSmsUser?.emailVerifiedAt).toBeNull();
-      expect(afterSmsUser?.posActivationRequired).toBe(true);
-
-      // 3. RBAC: customer and STAFF without ORDER_CREATE denied on pos-verify routes
+      // 3. RBAC: customer and STAFF without ORDER_CREATE remain denied on pos-verify routes
       const custToken = signJwtFor({ id: walkinCustomerId, email: "walkin.counter@storra.test", role: "CUSTOMER" });
       for (const unauthorizedToken of [custToken, staffNoPermJwt]) {
         const denied = await request(appCtx.app)
@@ -408,7 +393,7 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
         expect(denied.status).toBe(403);
       }
 
-      // 4. Staff with ORDER_CREATE initiates pos_counter_verify (mismatched submitted email rejected 400)
+      // 4. Staff with ORDER_CREATE cannot request unnecessary verification for an already active account
       const emailMismatch = await request(appCtx.app)
         .post("/api/order/admin-order/pos-verify/request-otp")
         .set("Origin", origin)
@@ -427,66 +412,11 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
         .set("X-Forwarded-For", nextTestIp())
         .send({ customerId: walkinCustomerId });
       expect(posReq.status).toBe(200);
-      expect(posReq.body.alreadyVerified).toBe(false);
-      expect(posReq.body.challengeId).toBeTruthy();
+      expect(posReq.body.alreadyVerified).toBe(true);
+      expect(posReq.body.challengeId).toBeUndefined();
 
-      const posOtp = await readOtpForChallenge(posReq.body.challengeId);
-
-      // Cross-purpose attack: submitting pos_counter_verify challenge against customer_login fails!
-      const crossPurpose = await request(appCtx.app)
-        .post("/api/auth/customer/login/verify-otp")
-        .set("Origin", origin)
-        .set("X-CSRF-Token", csrfToken)
-        .set("Cookie", [`csrfToken=${csrfToken}`])
-        .set("X-Forwarded-For", nextTestIp())
-        .send({
-          email: "walkin.counter@storra.test",
-          challengeId: posReq.body.challengeId,
-          otp: posOtp,
-        });
-      expect(crossPurpose.status).toBe(401);
-
-      // 5. Verify POS OTP -> stamps emailVerifiedAt, clears posActivationRequired, records audit log
-      const posVerifyOk = await request(appCtx.app)
-        .post("/api/order/admin-order/pos-verify/verify-otp")
-        .set("Origin", origin)
-        .set("X-CSRF-Token", csrfToken)
-        .set("Cookie", [`csrfToken=${csrfToken}`, `jwt=${staffWithPermJwt}`])
-        .set("X-Forwarded-For", nextTestIp())
-        .send({
-          customerId: walkinCustomerId,
-          challengeId: posReq.body.challengeId,
-          otp: posOtp,
-        });
-      expect(posVerifyOk.status).toBe(200);
-      expect(posVerifyOk.body.customer?.emailVerifiedAt).toBeTruthy();
-      expect(posVerifyOk.body.customer?.posActivationRequired).toBe(false);
-
-      const activatedCustomer = await User.findById(walkinCustomerId).lean();
-      expect(activatedCustomer?.emailVerifiedAt).toBeTruthy();
-      expect(activatedCustomer?.posActivationRequired).toBe(false);
-
-      const auditEntry = await AuditLog.findOne({
-        action: "POS_CUSTOMER_EMAIL_VERIFIED",
-        entityId: walkinCustomerId,
-      }).lean();
-      expect(auditEntry).toBeTruthy();
-
-      // 6. Now standard customer Email OTP login issues a REAL (non-decoy) challenge and succeeds!
-      const nowLoginReq = await request(appCtx.app)
-        .post("/api/auth/customer/login/request-otp")
-        .set("Origin", origin)
-        .set("X-CSRF-Token", csrfToken)
-        .set("Cookie", [`csrfToken=${csrfToken}`])
-        .set("X-Forwarded-For", nextTestIp())
-        .send({ email: "walkin.counter@storra.test" });
-      expect(nowLoginReq.status).toBe(200);
-      const realChallenge = await OtpChallenge.findOne({
-        challengeId: nowLoginReq.body.challengeId,
-      }).lean();
-      expect(realChallenge?.isDecoy).toBe(false);
-
-      const loginOtp = await readOtpForChallenge(nowLoginReq.body.challengeId);
+      // 5. Customer completes the regular login OTP challenge
+      const loginOtp = await readOtpForChallenge(customerLoginAttempt.body.challengeId);
       const loginVerify = await request(appCtx.app)
         .post("/api/auth/customer/login/verify-otp")
         .set("Origin", origin)
@@ -495,11 +425,14 @@ describe("PR 2 — Authenticated Profile Email Verification & POS Counter Email 
         .set("X-Forwarded-For", nextTestIp())
         .send({
           email: "walkin.counter@storra.test",
-          challengeId: nowLoginReq.body.challengeId,
+          challengeId: customerLoginAttempt.body.challengeId,
           otp: loginOtp,
         });
       expect(loginVerify.status).toBe(200);
       expect(loginVerify.body.user?.id).toBe(walkinCustomerId);
+      const afterLogin = await User.findById(walkinCustomerId).lean();
+      expect(afterLogin?.emailVerifiedAt?.getTime()).toBe(dbWalkin?.emailVerifiedAt?.getTime());
+      expect(afterLogin?.posActivationRequired).toBe(false);
     });
 
     it("preserves historical selected-customer POS order placement intact even when customer email is unverified", async () => {
