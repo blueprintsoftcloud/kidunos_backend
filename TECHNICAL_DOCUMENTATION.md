@@ -1,399 +1,449 @@
-# Coupon Usage Count on Cancellation: Issue & Implementation of Fix
+# Technical Implementation Documentation: Category Filtering & UI/UX Optimizations
 
-This document details the coupon deduction issue and the exact backend and frontend implementation required to replicate the fix in another codebase.
-
----
-
-## 1. The Issue
-
-### Why the count decreased before payment:
-When a customer clicks **"Pay Online"**:
-* The backend creates the order with `orderStatus: "PROCESSING"` and `paymentStatus: "PENDING"`.
-* In that **same initial database transaction** (before the customer even enters payment details), the backend consumes the coupon:
-  ```ts
-  if (resolvedCouponId) {
-    await tx.coupon.update({
-      where: { id: resolvedCouponId },
-      data: { usedCount: { increment: 1 } },
-    });
-  }
-  ```
-
-### Why it was not restored on cancellation:
-When the customer closes the payment popup, payment fails, or the order is cancelled:
-* The backend runs the cancellation rollback (`restoreStockNow`).
-* This function returned **product stock** back to inventory, but **completely omitted coupon restoration**. The coupon's `usedCount` remained permanently incremented by 1.
-
-### Why the admin panel showed "Expired":
-In the admin coupon management table (`CouponManagement.tsx`):
-```ts
-const isExpired = (c: Coupon) =>
-  (c.expiresAt != null && new Date(c.expiresAt) < new Date()) ||
-  (c.maxUses != null && c.usedCount >= c.maxUses);
-```
-If a coupon has `Max Uses: 1`, as soon as `usedCount` becomes `1`, the check `usedCount >= maxUses` (`1 >= 1`) evaluates to `true`. The UI labels an exhausted coupon as **"Expired"**, even though the date has not passed.
+This document provides complete, step-by-step code and configuration instructions for the recent features, fixes, and UI/UX optimizations implemented in the storefront. You can directly copy and adapt these changes to other codebases.
 
 ---
 
-## 2. Cancellation Architecture
+## 1. Category Attribute Filter 500 Error Fix (`Kg`, `gm` Filters)
 
-Orders can be cancelled through 4 distinct entry points:
-1. **Customer closes payment popup / aborts payment** (`POST /api/order/cancel/:id` -> `cancelOrder`)
-2. **Payment Gateway Webhook failure** (`POST /api/order/razorpay-webhook` -> `handleRazorpayWebhook`)
-3. **Admin manual cancellation** (`PUT /api/orders/update-status/:id` -> `updateStatus`)
-4. **Background maintenance cron** (`cleanupAbandonedOrders` for uncompleted sessions older than 30 mins)
-
-All 4 pathways route to a single rollback function: **`restoreStockNow()`** in `backend/src/services/inventory.service.ts`.  
-Placing the coupon restoration here fixes all 4 cancellation scenarios in one place.
+### Overview & Problem Statement
+* **Symptom:** Selecting dynamic category filters (such as `Kg`, `gm`) resulted in an HTTP 500 error: `{"message": "error in products fetching by the selected category ID"}`.
+* **Root Cause 1 (Frontend):** The API `/user/shop/categories/:categoryId/filters` returns attributes with values having `ids: string[]` (multiple leaf category attribute value IDs). The frontend was reading `val.id` (singular), which was `undefined`, passing `?attributeValueIds=undefined` in query parameters.
+* **Root Cause 2 (Backend):** The backend utility `buildAttributeValueWhereConditions` split the CSV by commas and checked only `Boolean(s)`. The string `"undefined"` is truthy in JavaScript, so it was passed directly into Prisma/MongoDB query `where: { id: { in: ids } }`, causing MongoDB to throw a `CastError: Cast to ObjectId failed for value "undefined" at path "_id"`.
 
 ---
 
-## 3. Backend Implementation
+### File 1: Backend Fix
+**Path:** `backend/src/utils/attributeFilter.ts`
 
-### File: `backend/src/services/inventory.service.ts`
+#### Code Modification:
+Add hexadecimal 24-character ObjectId regex validation (`/^[0-9a-fA-F]{24}$/`) so invalid or non-ObjectId values like `"undefined"` are safely stripped.
 
-#### Step 1: Import the `Coupon` Model
-```ts
-import { Product, ProductVariant, Order, Coupon } from "../models/mongoose";
+```typescript
+// Location: backend/src/utils/attributeFilter.ts
+// Function: buildAttributeValueWhereConditions
+
+export const buildAttributeValueWhereConditions = async (idsCsv: string): Promise<AttributeFilterResult> => {
+  // Filter out empty strings AND any values that are not valid 24-char hex ObjectIds
+  const ids = idsCsv
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => Boolean(s) && /^[0-9a-fA-F]{24}$/.test(s));
+
+  if (ids.length === 0) return { conditions: [], variantNarrowing: new Map() };
+
+  const values = await prisma.categoryAttributeValue.findMany({
+    where: { id: { in: ids } },
+    include: { attribute: { select: { name: true } } },
+  });
+  
+  // (Remaining implementation stays unchanged...)
 ```
 
-#### Step 2: Implement Coupon Restoration in `restoreStockNow()`
-Inside `restoreStockNow(data: RestoreStockJobData)`, right after the atomic `Order.findOneAndUpdate` claim, add the coupon decrement logic:
+---
 
-```ts
-const restoreStockNow = async (data: RestoreStockJobData) => {
-  // 1. Atomic compare-and-swap (ensures rollback only executes ONCE per order)
-  const claimed = await Order.findOneAndUpdate(
-    { _id: data.orderId, stockRestored: { $ne: true } },
-    { $set: { stockRestored: true } },
-  );
-  if (!claimed) {
-    logger.info(`[inventory] restore-stock for order ${data.orderId} already applied — skipping (idempotent)`);
-    return;
-  }
+### File 2: Frontend Fix
+**Path:** `frontend/src/cart/CategoryProductPage.tsx`
 
-  // 2. [FIX] Decrement coupon usage if a coupon was redeemed on this order
-  if (claimed.couponId) {
-    try {
-      await Coupon.updateOne(
-        { _id: claimed.couponId, usedCount: { $gt: 0 } }, // Prevents count from ever going below 0
-        { $inc: { usedCount: -1 } }                        // Restores 1 usage back
+#### 2.1 Sanitize API Query Parameters
+In `fetchProductsByCategory`, ensure only valid IDs are attached to the API request:
+
+```typescript
+// Location: inside fetchProductsByCategory()
+
+const validAttrValueIds = activeAttrValueIds.filter(
+  (id) => Boolean(id) && id !== "undefined"
+);
+if (validAttrValueIds.length > 0) {
+  params.attributeValueIds = validAttrValueIds.join(",");
+}
+```
+
+#### 2.2 Category Attribute Popover & Checkbox Handling
+Update the dynamic attribute dropdown popover to handle `val.ids: string[]` instead of `val.id`:
+
+```tsx
+{/* Dynamic Category Attributes (Kg, gm, Stone, etc.) */}
+{categoryAttributes.map((attr) => (
+  <Popover key={attr.name} className="relative">
+    {({ open }) => {
+      // Calculate how many values under this attribute are currently checked
+      const selectedCount = attr.values.filter((v) =>
+        v.ids?.some((id) => activeAttrValueIds.includes(String(id)))
+      ).length;
+
+      return (
+        <>
+          <Popover.Button className="inline-flex items-center gap-1 text-xs sm:text-[13px] text-gray-800 hover:text-black font-normal focus:outline-none cursor-pointer transition-colors py-1.5 px-0.5 sm:px-0 sm:py-1">
+            <span>{attr.name}</span>
+            {selectedCount > 0 && (
+              <span className="h-4 w-4 rounded-full bg-black text-white text-[9px] flex items-center justify-center font-bold">
+                {selectedCount}
+              </span>
+            )}
+            <ChevronDown
+              className={`h-3 w-3 text-gray-500 transition-transform duration-200 ${
+                open ? "rotate-180" : ""
+              }`}
+            />
+          </Popover.Button>
+
+          <AutoAlignPopoverPanel className="right-0 sm:right-auto sm:left-0 mt-2 w-52 sm:w-56 max-h-72 overflow-y-auto bg-white rounded-xl shadow-xl border border-gray-200 p-3 ring-1 ring-black/5 animate-in fade-in zoom-in-95 duration-150">
+            <div className="space-y-2">
+              {attr.values.map((val) => {
+                const valIds = (val.ids || []).map(String);
+                const isChecked = valIds.some((id) =>
+                  activeAttrValueIds.includes(id)
+                );
+
+                return (
+                  <label
+                    key={val.value}
+                    className="flex items-center gap-2.5 text-xs text-gray-800 cursor-pointer select-none py-1 px-1 rounded-md hover:bg-gray-50"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={() => {
+                        setActiveAttrValueIds((prev) =>
+                          isChecked
+                            ? prev.filter((id) => !valIds.includes(id))
+                            : Array.from(new Set([...prev, ...valIds]))
+                        );
+                      }}
+                      className="w-3.5 h-3.5 text-black accent-black rounded-[2px] cursor-pointer"
+                    />
+                    <span>{val.value}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </AutoAlignPopoverPanel>
+        </>
       );
-      logger.info(`[inventory] Restored coupon ${claimed.couponId} usage for cancelled order ${data.orderId}`);
-    } catch (couponErr) {
-      logger.error(`[inventory] Failed to restore coupon usage for order ${data.orderId}`, couponErr);
-    }
-  }
-
-  // 3. Existing product inventory restoration continues...
-  for (const item of data.items) {
-    if (item.variantId) {
-      await ProductVariant.updateOne({ _id: item.variantId }, { $inc: { stock: item.quantity } });
-      await syncProductFromVariants(item.productId);
-    } else {
-      await Product.updateOne({ _id: item.productId }, { $inc: { stock: item.quantity } });
-    }
-  }
-};
+    }}
+  </Popover>
+))}
 ```
 
----
-
-## 4. Frontend Implementation
-
-### File: `frontend/src/cart/CheckoutPage.tsx`
-
-When the customer dismisses the payment popup or payment fails, the frontend triggers the cancellation endpoint:
+#### 2.3 Active Filter Badges Removal Logic
+Update the active filter badge list to remove all related IDs when the "X" button is clicked:
 
 ```tsx
-let orderClosed = false;
-const cancelPendingOrder = async () => {
-  if (orderClosed || isPaymentSuccess.current) return;
-  orderClosed = true;
-  try {
-    await api.post(`/order/cancel/${res.data.order.id}`);
-  } catch (err) {
-    console.error("Cancel failed", err);
-  }
-};
-
-const options = {
-  key: razorpayKey,
-  amount: res.data.rzpOrder.amount,
-  order_id: res.data.rzpOrder.id,
-  handler: async (response: any) => {
-    isPaymentSuccess.current = true;
-    // ... verify payment
-  },
-  modal: {
-    ondismiss: async function () {
-      setIsRazorpayOpen(false);
-      setLoading(false);
-      if (isPaymentSuccess.current) return;
-      // Trigger cancel when customer closes the modal without paying
-      await cancelPendingOrder();
-      toast.error("Payment cancelled.");
-    },
-  },
-};
-
-const rzp = new (window as any).Razorpay(options);
-
-rzp.on("payment.failed", async function (response: any) {
-  toast.error("Payment Failed");
-  if (!isPaymentSuccess.current) {
-    await cancelPendingOrder();
-  }
-});
-
-rzp.open();
-```
-
----
-
-## 5. Why This Implementation Is Safe
-
-1. **Idempotent (No Double Decrements):**  
-   `Order.findOneAndUpdate({ _id: data.orderId, stockRestored: { $ne: true } }, { $set: { stockRestored: true } })` is an atomic compare-and-swap. Even if a user clicks cancel twice or a webhook arrives concurrently, only the **first** call gets a valid `claimed` document. Subsequent calls return immediately.
-2. **Floored at Zero:**  
-   The condition `{ usedCount: { $gt: 0 } }` guarantees that `usedCount` can **never become negative**.
-3. **Isolated Error Handling:**  
-   The coupon update is wrapped in its own `try/catch`. If a coupon was deleted by an admin, stock restoration continues unhindered.
-4. **Universal Coverage:**  
-   Because all 4 cancellation flows call `restoreStockNow()`, the coupon is restored whether the order was cancelled by the customer, by payment failure, by admin, or by automated background cleanup.
-
----
-
-# Restricting Invoices for Cancelled Orders (Customer-Facing)
-
-This section documents the requirement and full-stack implementation to prevent customers from viewing or downloading invoices for cancelled orders, while preserving administrative and accounting access for staff/admins.
-
----
-
-## 1. Requirement & Problem Statement
-
-### The Problem:
-* Previously, customer-facing pages showed an **Invoice** or **View Invoice** action button for all orders, including those with `orderStatus: "CANCELLED"`.
-* If a customer visited `/invoice/:orderId` directly or queried the order endpoint `GET /api/orders/:id`, the system rendered the complete invoice and receipt PDF controls even for cancelled orders.
-
-### The Objective:
-* Completely prevent customers from viewing, generating, or downloading invoices for cancelled orders.
-* Hide invoice buttons on customer order and transaction views.
-* Block customer direct access to `/invoice/:orderId` with a clear "Invoice Unavailable" message.
-* Enforce backend API security on `GET /api/orders/:id` so customers cannot bypass the UI restriction.
-* Keep invoice visibility intact for privileged roles (`ADMIN`, `SUPER_ADMIN`, `STAFF`) for audit, dispute resolution, tax, and bookkeeping requirements.
-
----
-
-## 2. Full-Stack Architecture & Defense-in-Depth
-
-The restriction is implemented across four distinct layers:
-
-1. **Customer Orders View (`MyOrdersPage.tsx`)**: Hides the "Invoice" button on order cards if `orderStatus` is `CANCELLED`.
-2. **Customer Transactions View (`TransactionHistory.tsx`)**: Hides the "View Invoice" button in expanded transaction details if `orderStatus` is `CANCELLED`.
-3. **Invoice Page Guard (`InvoicePage.tsx`)**: Blocks page rendering if the authenticated user is a customer and the order is cancelled, showing an "Invoice Unavailable" state instead.
-4. **Backend API Authorization (`order.controller.ts`)**: Enforces `403 Forbidden` on `GET /api/orders/:id` if a customer attempts to query a cancelled order.
-
----
-
-## 3. Backend Implementation
-
-### File: `backend/src/controllers/order.controller.ts`
-
-In `getOrderById` (`GET /api/orders/:id`):
-
-```ts
-// Customers may only fetch their own orders
-if (
-  requestingUser.role !== Role.ADMIN &&
-  requestingUser.role !== Role.SUPER_ADMIN &&
-  requestingUser.role !== Role.STAFF &&
-  order.userId !== requestingUser.id
-) {
-  return res.status(403).json({ message: "Not authorised" });
-}
-
-// Customers cannot view invoices for cancelled orders
-if (
-  requestingUser.role !== Role.ADMIN &&
-  requestingUser.role !== Role.SUPER_ADMIN &&
-  requestingUser.role !== Role.STAFF &&
-  order.orderStatus?.toUpperCase() === "CANCELLED"
-) {
-  return res.status(403).json({ message: "Invoices are not available for cancelled orders." });
-}
-```
-
----
-
-## 4. Frontend Implementation
-
-### 1. File: `frontend/src/orders/MyOrdersPage.tsx`
-Conditionally render the "Invoice" button only when the order status is not `CANCELLED`:
-
-```tsx
-<div className="flex items-center gap-2 self-start sm:self-center">
-  <StatusBadge rawStatus={order.orderStatus} />
-  {order.orderStatus?.toUpperCase() !== "CANCELLED" && (
-    <button
-      onClick={() => navigate(`/invoice/${order.id}`)}
-      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-bold uppercase tracking-wider transition-all shadow-sm bg-white"
-      style={{ borderColor: "var(--theme-primary)", color: "var(--theme-primary)" }}
-      title="View Invoice"
-    >
-      <FileText className="w-3.5 h-3.5" />
-      Invoice
-    </button>
+{/* Active Filter Chips */}
+{activeAttrValueIds.length > 0 &&
+  categoryAttributes.flatMap((a) =>
+    a.values
+      .filter((v) =>
+        v.ids?.some((id) => activeAttrValueIds.includes(String(id)))
+      )
+      .map((v) => {
+        const vIds = (v.ids || []).map(String);
+        return (
+          <span
+            key={`${a.name}-${v.value}`}
+            className="inline-flex items-center gap-1.5 rounded-full bg-stone-100 border border-stone-200 px-3 py-1 text-xs text-gray-800"
+          >
+            <span>
+              {a.name}: {v.value}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setActiveAttrValueIds((prev) =>
+                  prev.filter((id) => !vIds.includes(id))
+                )
+              }
+              className="hover:text-black cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        );
+      })
   )}
-</div>
 ```
 
-### 2. File: `frontend/src/pages/TransactionHistory.tsx`
-Conditionally render the "View Invoice" button in `TransactionDetails` only when the transaction order status is not `CANCELLED`:
+---
+
+## 2. Subcategory Showcase on Category Products Page
+
+### Overview & Goal
+Allows customers to see and navigate between subcategories directly on the Category Product Page (e.g. inside `(A1)VEGETABLE`, they can switch between `All`, `Combo Vegetable`, `Daily Essentials`, etc.) via horizontal scrollable pills/chips. If a category has no subcategories (e.g. `(A2)FISH`), the showcase bar hides automatically.
+
+---
+
+### File: Frontend Implementation
+**Path:** `frontend/src/cart/CategoryProductPage.tsx`
+
+#### 2.1 State Declarations
+Add the following state variables near top of `CategoryProductsPage`:
+
+```typescript
+// Subcategories showcase state
+const [rootCategory, setRootCategory] = useState<{ id: string; name: string } | null>(null);
+const [subcategories, setSubcategories] = useState<{ id: string; name: string; image?: string }[]>([]);
+const [currentCategoryId, setCurrentCategoryId] = useState<string>("");
+```
+
+#### 2.2 Category Hierarchy Resolution in `useEffect`
+Inside the `useEffect` that triggers on `[slug]`:
+
+```typescript
+useEffect(() => {
+  window.scrollTo({ top: 0, behavior: "instant" });
+  setInitialLoading(true);
+  setProducts([]);
+
+  if (slug) {
+    api
+      .get("/user/shop/categories")
+      .then((res) => {
+        const rawList = res.data.categories || [];
+        const normalized: FlatCategory[] = rawList.map((c: any) => ({
+          id: String(c.id ?? c._id),
+          name: c.name,
+          parentId: c.parentId ? String(c.parentId) : null,
+        }));
+
+        // Find currently visited category
+        const matched = rawList.find(
+          (c: any) =>
+            String(c.id) === String(slug) ||
+            String(c._id) === String(slug) ||
+            String(c.code).toLowerCase() === String(slug).toLowerCase() ||
+            String(c.name).toLowerCase() === String(slug).toLowerCase()
+        );
+        if (!matched) return;
+
+        const matchedId = String(matched.id ?? matched._id);
+        setCurrentCategoryId(matchedId);
+
+        // Climb up hierarchy to find root ancestor
+        let rootNode = normalized.find((c) => c.id === matchedId) ?? null;
+        while (rootNode?.parentId) {
+          const parent = normalized.find((c) => c.id === rootNode!.parentId);
+          if (!parent) break;
+          rootNode = parent;
+        }
+
+        if (rootNode?.name && isNaN(Number(rootNode.name.trim()))) {
+          setCategoryName(rootNode.name);
+        }
+
+        // Direct children if viewing parent, or sibling children if viewing child
+        const directChildren = rawList.filter(
+          (c: any) => String(c.parentId) === matchedId
+        );
+        const siblingChildren = matched.parentId
+          ? rawList.filter(
+              (c: any) => String(c.parentId) === String(matched.parentId)
+            )
+          : [];
+        const childCategories =
+          directChildren.length > 0 ? directChildren : siblingChildren;
+
+        let displayParentId = matchedId;
+        if (directChildren.length === 0 && matched.parentId) {
+          displayParentId = String(matched.parentId);
+        }
+        const parentNode =
+          normalized.find((c) => c.id === displayParentId) || rootNode;
+
+        if (childCategories.length > 0 && parentNode) {
+          setRootCategory({ id: parentNode.id, name: parentNode.name });
+          setSubcategories(
+            childCategories.map((c: any) => ({
+              id: String(c.id ?? c._id),
+              name: c.name,
+              image: c.image,
+            }))
+          );
+        } else {
+          setRootCategory(null);
+          setSubcategories([]);
+        }
+      })
+      .catch(() => {
+        setRootCategory(null);
+        setSubcategories([]);
+      });
+  }
+}, [slug]);
+```
+
+#### 2.3 Horizontal Showcase Pills JSX
+Place this JSX directly beneath the `<h1>{categoryName}</h1>` title and immediately before the filter bar:
 
 ```tsx
-{tx.orderStatus?.toUpperCase() !== "CANCELLED" && (
-  <div className="flex justify-end pt-1">
+{/* --- SUBCATEGORY PILLS (Horizontal Scrollable Showcase) --- */}
+{!isCategoryEmpty && subcategories.length > 0 && (
+  <div className="mb-5 -mt-1 flex items-center gap-2 overflow-x-auto pb-2 scrollbar-none [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+    {/* All Pill */}
     <button
-      onClick={onViewInvoice}
-      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold uppercase tracking-wider shadow-sm transition-all text-center hover:brightness-110 active:scale-95 cursor-pointer"
-      style={{ background: "var(--theme-primary)", color: "var(--theme-primary-ink)" }}
+      type="button"
+      onClick={() => {
+        if (rootCategory) navigate(`/categories/${rootCategory.id}`);
+      }}
+      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-all duration-200 shrink-0 cursor-pointer ${
+        currentCategoryId === rootCategory?.id
+          ? "bg-gray-900 text-white shadow-xs"
+          : "bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-200/80"
+      }`}
     >
-      <Receipt className="w-3.5 h-3.5" />
-      View Invoice
+      All
     </button>
+
+    {/* Subcategory Pills */}
+    {subcategories.map((sub) => {
+      const isSelected = currentCategoryId === sub.id;
+      const imgUrl = sub.image ? resolveAssetUrl(sub.image) : undefined;
+      return (
+        <button
+          key={sub.id}
+          type="button"
+          onClick={() => navigate(`/categories/${sub.id}`)}
+          className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-all duration-200 shrink-0 cursor-pointer ${
+            isSelected
+              ? "bg-gray-900 text-white shadow-xs"
+              : "bg-gray-100 hover:bg-gray-200 text-gray-700 border border-gray-200/80"
+          }`}
+        >
+          {imgUrl && (
+            <img
+              src={imgUrl}
+              alt={sub.name}
+              className="w-4 h-4 rounded-full object-cover shrink-0"
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = "none";
+              }}
+            />
+          )}
+          <span>{sub.name}</span>
+        </button>
+      );
+    })}
   </div>
 )}
 ```
 
-### 3. File: `frontend/src/pages/InvoicePage.tsx`
-Block invoice rendering for customers navigating directly to `/invoice/:orderId`:
+---
+
+## 3. All Categories Page Top Spacing & SEO Optimization
+
+### Overview & Problem Statement
+* **Symptom:** On the All Categories page (`/categories`), there was an excessively large empty white space between the fixed site navigation header and the "ALL CATEGORIES" page title.
+* **Root Cause:** The page container used redundant hardcoded padding (`pt-24 sm:pt-28 md:pt-32` and inner `py-8 sm:py-12`), pushing the breadcrumbs and heading too far down beneath the fixed site navbar.
+* **Fix:** Replaced redundant padding with the standardized dynamic CSS variable offset `mt-[var(--app-header-h,4.5rem)]` and clean compact padding `pt-3 pb-12 sm:pt-4 sm:pb-16`. Updated SEO branding to default to `eNwie`.
+
+---
+
+### File: Frontend Implementation
+**Path:** `frontend/src/pages/AllCategoriesPage.tsx`
+
+#### 3.1 Code Modification: Container & Header Spacing
 
 ```tsx
-const isPrivileged = ["ADMIN", "SUPER_ADMIN", "STAFF"].includes(user?.role ?? "");
-const isCancelledForCustomer = !isPrivileged && order?.orderStatus?.toUpperCase() === "CANCELLED";
+// Location: frontend/src/pages/AllCategoriesPage.tsx (Inside return statement)
 
-if (error || !order || isCancelledForCustomer) {
-  return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-50 px-4">
-      <div className="max-w-md text-center p-8 bg-white rounded-2xl border border-gray-200 shadow">
-        <XCircle className="w-12 h-12 text-red-400 mx-auto mb-4" />
-        <h2 className="text-lg font-bold text-gray-900 mb-2">
-          {isCancelledForCustomer ? "Invoice Unavailable" : "Error"}
-        </h2>
-        <p className="text-gray-500 mb-6">
-          {isCancelledForCustomer
-            ? "Invoices are not available for cancelled orders."
-            : error ?? "Order not found."}
-        </p>
-        <button
-          onClick={() => navigate(-1)}
-          className="px-6 py-2 bg-black text-white rounded-full text-sm font-bold uppercase tracking-wider hover:bg-gray-900 transition"
-        >
-          Go Back
-        </button>
-      </div>
+<main className="flex-1 w-full px-4 sm:px-6 md:px-8 lg:px-10 xl:px-12 pt-3 pb-12 sm:pt-4 sm:pb-16 mt-[var(--app-header-h,4.5rem)]">
+  {/* Breadcrumb Navigation */}
+  <nav className="flex items-center gap-1.5 text-xs text-gray-400 mb-4 uppercase tracking-wider">
+    <Link to="/" className="hover:text-black transition-colors">
+      Home
+    </Link>
+    <span>/</span>
+    <span className="text-gray-900 font-medium">Categories</span>
+  </nav>
+
+  {/* Page Header */}
+  <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-4 mb-6 sm:mb-8 border-b border-gray-200">
+    <div className="flex items-center gap-2.5">
+      <h1 className="text-2xl sm:text-3xl md:text-4xl font-light tracking-tight text-gray-950 font-sans uppercase">
+        All Categories
+      </h1>
+      {rootCategories.length > 0 && (
+        <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-[#7c3aed]">
+          {searchQuery.trim()
+            ? `${rootCategories.length} ${rootCategories.length === 1 ? "Result" : "Results"}`
+            : `${rootCategories.length} Collections`}
+        </span>
+      )}
     </div>
-  );
-}
+  </div>
 ```
 
-Also, capture API error responses if the backend rejects the request:
+---
+
+## 4. Uniform Category Card Height & Subcategories Single-Line Preview
+
+### Overview & Problem Statement
+* **Symptom:** On `/categories`, category cards had uneven heights across rows:
+  * Categories with multiple subcategories (e.g. `Bottles & Tumblers`) rendered multi-line wrapped pill badges (`Foldable Bottles`, `Glass Bottle Coll...`, `Tumblers`, `Vacuum Insulated...`), stretching the card vertically.
+  * Categories with 0 or 1 subcategory (e.g. `Bathroom Storage & Organizers`, `Desk Organizers`) rendered only `Explore collection >` at the bottom, creating a large, awkward blank gap in the middle of the card due to `justify-between`.
+* **Fix (Option 1):** Replaced the multi-line pill wrap with a **uniform single-line preview footer**:
+  * If subcategories exist: renders a comma-separated preview of subcategory names (`Foldable Bottles, Glass Bottle Collection, Tumblers...`) with `truncate max-w-[85%]`.
+  * Desktop hover tooltip (`title` attribute) reveals all subcategories on mouseover.
+  * If no subcategories exist: renders `Explore collection`.
+  * Micro-animated `ChevronRight` icon indicates clickability.
+  * Card image top-right badge continues to display the total style count (e.g. `4 styles`).
+  * **Result:** Every card across the grid maintains a strictly uniform, identical height on all screen sizes.
+
+---
+
+### File: Frontend Implementation
+**Path:** `frontend/src/pages/AllCategoriesPage.tsx`
+
+#### 4.1 Code Modification: Single-Line Preview Footer
+
+Replace the previous multi-line pill tags container with the single-line footer:
+
 ```tsx
-api.get(`/order/${orderId}`)
-  .then((res) => setOrder(res.data.order))
-  .catch((err) => {
-    const status = err?.response?.status;
-    const msg = err?.response?.data?.message;
-    if (msg) setError(msg);
-    else if (status === 403) setError("You are not authorised to view this invoice.");
-    else if (status === 404) setError("Order not found.");
-    else setError("Failed to load invoice. Please try again.");
-  })
-  .finally(() => setLoading(false));
+// Location: frontend/src/pages/AllCategoriesPage.tsx (Inside rootCategories.map())
+
+{/* Subcategories Footer (Uniform single-line preview with chevron) */}
+{!isCircle && (
+  <Link
+    to={`/categories/${categoryId}`}
+    className="mt-2.5 pt-2.5 border-t border-gray-100 flex items-center justify-between text-xs w-full text-gray-500 hover:text-black transition-colors"
+    title={subcategories.length > 0 ? subcategories.map((s) => s.name).join(", ") : undefined}
+  >
+    <span className="text-[11px] text-gray-500 group-hover:text-gray-800 transition-colors truncate max-w-[85%]">
+      {subcategories.length > 0
+        ? subcategories.map((s) => s.name).join(", ")
+        : "Explore collection"}
+    </span>
+    <ChevronRight className="w-3.5 h-3.5 text-gray-400 group-hover:text-black group-hover:translate-x-0.5 transition-all shrink-0 ml-1" />
+  </Link>
+)}
 ```
 
 ---
 
-## 5. Verification & Testing
+## 5. Comprehensive Verification Checklist
 
-1. **Customer Order History**: Logged in as a customer, verified that orders in `PROCESSING`, `CONFIRMED`, `SHIPPED`, or `DELIVERED` status display the Invoice button, whereas orders with `CANCELLED` status do not show the button.
-2. **Customer Transaction History**: Verified that expanded details for cancelled orders omit the "View Invoice" button.
-3. **Direct URL Navigation**: Directly navigating to `/invoice/<cancelledOrderId>` as a customer renders the "Invoice Unavailable: Invoices are not available for cancelled orders." state.
-4. **Backend API Direct Call**: Sending `GET /api/orders/<cancelledOrderId>` with a customer Bearer token returns `403 Forbidden`.
-5. **Privileged Roles Unaffected**: Admins and staff can still view and print invoices for cancelled orders as required for accounting and records.
+### 1. Build Verification
+* Run `npx tsc --noEmit` in `frontend` (must pass with 0 errors).
+* Run `npx tsc` in `backend` (must pass with 0 errors).
+* Run `npm run build` in `frontend` (Vite production build must succeed).
 
----
+### 2. Category Attribute Filter Testing (`/categories/:slug`)
+* Open a category with dynamic attribute filters (e.g. `(A1)VEGETABLE` or `(A2)FISH` with `Kg`).
+* Select multiple filter options.
+* Verify HTTP response is `200 OK` (no MongoDB `CastError` 500 error) and only matching products appear.
+* Click the `X` on an active filter badge; verify the badge and filter state clear correctly.
 
-# UAE Mobile Number Validation for Admin & Staff
+### 3. Subcategory Showcase Testing (`/categories/:slug`)
+* Open a category with subcategories (`(A1)VEGETABLE`).
+* Verify `[ All ]` is active by default.
+* Click a subcategory pill (e.g. `[ Combo Vegetable ]`). Verify that the URL updates, products reload, and the clicked pill is highlighted in solid black.
+* Click `[ All ]` to return to the full list.
+* Open a category without subcategories (`(A2)FISH`). Verify that the horizontal subcategory pill bar hides automatically.
 
-This section documents the update made to support UAE mobile numbers across the administrative user management interfaces and backend validation schemas.
-
----
-
-## 1. Requirement & Problem Statement
-
-### The Problem:
-* Previously, the **Add New Admin** modal (`AddAdminModal.tsx`), **Add/Edit Staff** modal (`StaffManagement.tsx`), and **Edit User** modal (`Listusers.tsx`) strictly enforced 10-digit Indian mobile formats (`^[6-9][0-9]{9}$` or `^[0-9]{10}$`).
-* The backend Zod schema (`staffCreateSchema` and `staffUpdateSchema` in `backend/src/schemas/staff.schema.ts`) also enforced `/^[6-9][0-9]{9}$/`, causing API rejection for any UAE mobile number.
-* When admins in the UAE tried to enter standard 9-digit UAE mobile numbers (e.g., `527296567` or `0527296567`), the forms rejected the input with `"Enter a valid 10-digit phone number."` or `"Phone must be a valid 10-digit Indian mobile number."`.
-
-### The Solution:
-* Standardize mobile number validation across Admin & Staff workflows to accept UAE mobile numbers (`5xxxxxxxx`, `05xxxxxxxx`, `+9715xxxxxxxx`, `9715xxxxxxxx`) while retaining backward-compatibility for legacy 10-digit Indian numbers.
-* Automatically normalize phone numbers (e.g. `0527296567` or `+971 52 729 6567` $\rightarrow$ canonical `527296567`) before saving to MongoDB / Prisma.
-
----
-
-## 2. Frontend Changes
-
-1. **`frontend/src/users/AddAdminModal.tsx`**:
-   - Added `isValidMobile` and `normalizeMobile` helper functions.
-   - Updated validation error message: `"Enter a valid UAE mobile number (e.g. 50 123 4567 or 050 123 4567)."`.
-   - Updated input attributes: `placeholder="e.g. 50 123 4567 or 050 123 4567"`, `maxLength={16}`, allowing spaces, hyphens, and `+`.
-   - Normalizes phone numbers in the submission payload.
-
-2. **`frontend/src/dashboard/StaffManagement.tsx`**:
-   - Expanded `isSupportedMobile` to accept UAE numbers with `05` prefix, `+971`, and `971`.
-   - Updated placeholder to `"e.g. 50 123 4567 or 050 123 4567"`, with `maxLength={16}` for both Create and Edit modals.
-   - Normalizes phone numbers prior to dispatching `POST /api/staff` and `PATCH /api/staff/:id`.
-
-3. **`frontend/src/users/Listusers.tsx`**:
-   - Replaced strict Indian regex check with `isSupportedMobile` and `normalizeMobile`.
-   - Updated input placeholder and dynamic validity indicator.
-
----
-
-## 3. Backend Changes
-
-1. **`backend/src/schemas/staff.schema.ts`**:
-   - Replaced `/^[6-9][0-9]{9}$/` with a Zod transform utilizing `normalizeUaeMobile` and `normalizeIndianMobile`.
-   - Returns clear error: `"Phone must be a valid UAE mobile number (e.g. 50 123 4567 or 050 123 4567) or 10-digit Indian mobile number"`.
-
-2. **`backend/src/controllers/admin.controller.ts`**:
-   - `createAdminUser` & `updateUser` now validate and normalize phone numbers using `normalizeUaeMobile(phone) ?? normalizeIndianMobile(phone)` before checking uniqueness and persisting to the database.
-
----
-
-## 4. Customer Account Creation Duplicate & Role Restriction Validation
-
-### Background & Issue
-During customer signup (`mode === "register"` in `CustomerAuthModal`), entering an already registered email or phone number previously invoked a silent anti-enumeration "decoy" pattern (`isDecoy = Boolean(existing)`). This returned `200 OK` to the frontend without dispatching an OTP email, trapping the user on the "VERIFY OTP" screen with an "Invalid verification code" error. Furthermore, entering an admin or staff email (such as `kidonusuae@gmail.com`) did not trigger the "Access Restricted" modal screen that existed in the sign-in flow.
-
-### Implementation Details
-
-1. **`backend/src/controllers/auth.controller.ts`**:
-   - **`customerSignupRequestOtp`**:
-     - Pre-checks `existingUsers` matching either the normalized email or submitted UAE phone variants (`submittedPhone`, `0...`, `971...`, `+971...`).
-     - If any matching user has an administrative or staff profile (`role !== "CUSTOMER"`), responds immediately with HTTP 403 `code: "ROLE_RESTRICTED"`.
-     - If the email is already registered, responds with HTTP 409 `code: "EMAIL_ALREADY_EXISTS"` and a prompt to sign in instead.
-     - If the mobile number is already registered, responds with HTTP 409 `code: "PHONE_ALREADY_EXISTS"`.
-     - If both match, responds with HTTP 409 `code: "EMAIL_AND_PHONE_ALREADY_EXISTS"`.
-     - Enqueues genuine OTP verification challenge with `isDecoy: false` so that legitimate new signups reliably receive OTP emails.
-   - **`customerSignupVerifyOtp`**:
-     - Added defense-in-depth check for role restrictions (`ROLE_RESTRICTED`) and phone format variants before creating the user document.
-
-2. **`frontend/src/components/CustomerAuthModal.tsx`**:
-   - Added handling for `EMAIL_ALREADY_EXISTS`, `PHONE_ALREADY_EXISTS`, `EMAIL_AND_PHONE_ALREADY_EXISTS`, and `SIGNUP_CONFLICT`.
-   - Populates inline validation errors (`setEmailError`, `setPhoneError`) and emits toast notifications advising the customer to sign in.
-   - Preserves `ROLE_RESTRICTED` handling which instantly transitions to the "Access Restricted" modal screen with "Try a different email".
-   - Clears `emailError` and `phoneError` dynamically as soon as the user modifies the inputs.
+### 4. All Categories Layout & Card Uniformity Testing (`/categories`)
+* Check the top space under the fixed navigation header; verify it is snug and aligned (no excessive whitespace).
+* Check all category cards across every grid row; verify they have identical, uniform height.
+* Categories with multiple subcategories display a clean single line with `...` truncation.
+* Hovering over the truncated text displays the full comma-separated subcategory list in the browser tooltip.
+* Categories with 0 subcategories display `Explore collection >`.
+* Hovering over any card smoothly animates image zoom and translates the chevron icon.

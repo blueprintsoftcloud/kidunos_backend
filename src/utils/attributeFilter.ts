@@ -31,7 +31,11 @@ export interface AttributeFilterResult {
 }
 
 export const buildAttributeValueWhereConditions = async (idsCsv: string): Promise<AttributeFilterResult> => {
-  const ids = idsCsv.split(",").map((s) => s.trim()).filter(Boolean);
+  // Filter out empty strings AND any values that are not valid 24-char hex ObjectIds
+  const ids = idsCsv
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => Boolean(s) && /^[0-9a-fA-F]{24}$/.test(s));
   if (ids.length === 0) return { conditions: [], variantNarrowing: new Map() };
 
   const values = await prisma.categoryAttributeValue.findMany({
