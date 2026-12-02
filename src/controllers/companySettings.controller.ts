@@ -574,6 +574,30 @@ export const updateActiveOccasion = async (req: Request, res: Response) => {
         "Mega Sale Event is Live! Biggest markdowns & seasonal price drops | Up to 70% OFF Everything — Grab Your Favorites While Stocks Last | Limited Time Celebration Deals Across All Product Categories",
       "summer-coastal":
         "Happy Summer! Breezy seasonal styles & sun-kissed essentials | Beat the heat in pure comfort with our Coastal Collection | Refresh Your Wardrobe with Light & Airy Seasonal Picks",
+      "new-year":
+        "Happy New Year! Wishing you joy and new beginnings | Celebrate with fresh finds and New Year offers | Start the year in style with our latest collection",
+      ramadan:
+        "Ramadan Kareem! Wishing you peace and blessings | Discover thoughtful Ramadan finds and gifts | Special offers for the holy month",
+      "eid-al-fitr":
+        "Eid Mubarak! Wishing you joy and togetherness | Celebrate Eid Al Fitr with our festive collection | Discover special Eid offers for the whole family",
+      "eid-al-adha":
+        "Eid Mubarak! Wishing you a blessed Eid Al Adha | Celebrate Eid Al Adha with special finds | Shop thoughtful gifts and festive favorites",
+      "childrens-day":
+        "Happy Children's Day! Here's to little smiles | Discover fun finds for kids | Celebrate the day with playful picks",
+      "mothers-day":
+        "Happy Mother's Day! Celebrating all the love you give | Find a thoughtful gift she'll love | Make her day extra special with our gift edit",
+      "summer-sale":
+        "Summer Sale is on! Discover seasonal savings | Shop summer favorites before they're gone | Fresh finds and sunny-season offers are here",
+      "winter-sale":
+        "Winter Sale is live! Explore seasonal favorites | Discover special prices on winter finds | Shop the Winter Sale and find something special",
+      "onam-sale":
+        "Happy Onam! Celebrate the season with festive finds | Onam Sale offers are live | Discover special picks for the season of togetherness",
+      "shopping-sale-11-11":
+        "11.11 Shopping Sale is live | Discover deals across the store | Shop your favorites during the 11.11 sale",
+      "eid-al-etihad":
+        "Happy Eid Al Etihad! Celebrating the spirit of the UAE | UAE National Day offers are live | Celebrate the UAE with special finds",
+      christmas:
+        "Merry Christmas! Wishing you joy and cheer | Find thoughtful gifts for everyone | Celebrate the season with festive offers",
     };
 
     if (occasionId && OCCASION_ANNOUNCEMENT_MAP[occasionId]) {

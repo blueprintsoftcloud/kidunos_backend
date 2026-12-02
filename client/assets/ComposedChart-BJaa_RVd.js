@@ -1,0 +1,1 @@
+import{r as a}from"./index-1a5mIWJK.js";import{C as o,n as t}from"./PieChart-DYqGQE5P.js";var p=["axis"],l=a.forwardRef((r,e)=>a.createElement(o,{chartName:"ComposedChart",defaultTooltipEventType:"axis",validateTooltipEventTypes:p,tooltipPayloadSearcher:t,categoricalChartProps:r,ref:e}));export{l as C};
